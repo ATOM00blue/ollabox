@@ -1,0 +1,29 @@
+# Binaries
+/ollabox
+/ollabox.exe
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Build / release output
+/dist/
+/build/
+
+# Test artifacts
+*.test
+*.out
+coverage.txt
+err.txt
+out.txt
+
+# Scratch
+/_smoke/
+/tmp/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

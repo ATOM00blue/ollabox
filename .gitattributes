@@ -1,0 +1,13 @@
+# Normalize line endings: treat all text files as LF in the repo.
+* text=auto eol=lf
+
+# Go files are always LF.
+*.go text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
+
+# Binaries should never be normalized.
+*.exe binary
+*.png binary
+*.gif binary
+*.jpg binary
