@@ -148,6 +148,14 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		a.chat, cmd = a.chat.Update(msg)
 		return a, cmd
+
+	case streamClosedMsg:
+		// A stream waiter unblocked on context cancellation. Deliver to both
+		// stream-bearing views; each ignores it unless it owns an active stream.
+		var c1, c2 tea.Cmd
+		a.chat, c1 = a.chat.Update(msg)
+		a.models, c2, _ = a.models.Update(msg)
+		return a, tea.Batch(c1, c2)
 	}
 
 	// Route remaining messages to the active view.

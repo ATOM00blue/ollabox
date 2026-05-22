@@ -44,6 +44,7 @@ type modelsModel struct {
 	pullStatus  string
 	pullPercent float64
 	pullSub     chan pullProgressMsg
+	pullCtx     context.Context // active pull context (for the progress waiter)
 	pullCancel  context.CancelFunc
 	spinner     spinner.Model
 }
@@ -119,13 +120,18 @@ func (m modelsModel) Update(msg tea.Msg) (modelsModel, tea.Cmd, string) {
 		return m, nil, ""
 
 	case pullProgressMsg:
-		if m.mode == modePulling {
+		if m.mode == modePulling && m.pullCtx != nil {
 			m.pullStatus = msg.progress.Status
 			if p := msg.progress.Percent(); p > 0 {
 				m.pullPercent = p
 			}
-			return m, waitForPullProgress(m.pullSub), ""
+			return m, waitForPullProgress(m.pullSub, m.pullCtx), ""
 		}
+		return m, nil, ""
+
+	case streamClosedMsg:
+		// The progress waiter unblocked because the pull context was cancelled;
+		// pullDoneMsg drives the final state.
 		return m, nil, ""
 
 	case pullDoneMsg:
@@ -134,6 +140,7 @@ func (m modelsModel) Update(msg tea.Msg) (modelsModel, tea.Cmd, string) {
 			m.pullCancel()
 			m.pullCancel = nil
 		}
+		m.pullCtx = nil
 		if msg.err != nil {
 			m.err = friendlyError(msg.err)
 		} else {
@@ -241,11 +248,12 @@ func (m *modelsModel) startPull(name string) tea.Cmd {
 	m.err = ""
 	m.pullInput.Blur()
 	ctx, cancel := context.WithCancel(context.Background())
+	m.pullCtx = ctx
 	m.pullCancel = cancel
 	return tea.Batch(
 		m.spinner.Tick,
 		streamPull(m.client, name, m.pullSub, ctx),
-		waitForPullProgress(m.pullSub),
+		waitForPullProgress(m.pullSub, ctx),
 	)
 }
 

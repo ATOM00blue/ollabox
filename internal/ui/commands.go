@@ -55,6 +55,11 @@ type deleteDoneMsg struct {
 	err   error
 }
 
+// streamClosedMsg is emitted when a waiter unblocks because its stream's context
+// was cancelled rather than because a new chunk arrived. The reducers ignore it;
+// it exists so the waiter goroutine can exit instead of blocking forever.
+type streamClosedMsg struct{}
+
 // ---- Commands (return tea.Cmd) ----
 
 func checkHealth(client *api.Client) tea.Cmd {
@@ -102,10 +107,24 @@ func streamChat(client *api.Client, req api.ChatRequest, sub chan chatChunkMsg, 
 	}
 }
 
-// waitForChatChunk blocks until the next chunk arrives on the channel.
-func waitForChatChunk(sub chan chatChunkMsg) tea.Cmd {
+// waitForChatChunk blocks until the next chunk arrives on the channel, or until
+// the stream's context is cancelled (so the waiter goroutine never leaks once
+// the stream ends). It also drains a value left on the channel when the sender
+// has already exited, in case both are ready.
+func waitForChatChunk(sub chan chatChunkMsg, ctx context.Context) tea.Cmd {
 	return func() tea.Msg {
-		return <-sub
+		select {
+		case msg := <-sub:
+			return msg
+		case <-ctx.Done():
+			// Prefer delivering a buffered chunk if one is already waiting.
+			select {
+			case msg := <-sub:
+				return msg
+			default:
+				return streamClosedMsg{}
+			}
+		}
 	}
 }
 
@@ -122,9 +141,21 @@ func streamPull(client *api.Client, model string, sub chan pullProgressMsg, ctx 
 	}
 }
 
-// waitForPullProgress blocks until the next pull update arrives.
-func waitForPullProgress(sub chan pullProgressMsg) tea.Cmd {
+// waitForPullProgress blocks until the next pull update arrives, or until the
+// stream's context is cancelled (so the waiter goroutine never leaks once the
+// pull ends).
+func waitForPullProgress(sub chan pullProgressMsg, ctx context.Context) tea.Cmd {
 	return func() tea.Msg {
-		return <-sub
+		select {
+		case msg := <-sub:
+			return msg
+		case <-ctx.Done():
+			select {
+			case msg := <-sub:
+				return msg
+			default:
+				return streamClosedMsg{}
+			}
+		}
 	}
 }

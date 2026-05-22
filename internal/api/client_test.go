@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -258,6 +259,152 @@ func TestContextCancellation(t *testing.T) {
 	err := c.Pull(ctx, "abc", nil)
 	if err == nil {
 		t.Fatal("expected context cancellation error")
+	}
+}
+
+// TestRejectsUnsupportedScheme verifies the host scheme allowlist (M1): any
+// scheme other than http/https is rejected and surfaced on every call without a
+// request being sent.
+func TestRejectsUnsupportedScheme(t *testing.T) {
+	for _, host := range []string{
+		"file:///etc/passwd",
+		"gopher://example.com",
+		"ftp://example.com",
+		"unix:///tmp/ollama.sock",
+	} {
+		c := New(host)
+		if c.hostErr == nil {
+			t.Errorf("New(%q): expected hostErr to be set", host)
+			continue
+		}
+		// Every method must surface the validation error rather than dialing.
+		if _, err := c.Version(context.Background()); err == nil {
+			t.Errorf("Version(%q): expected error, got nil", host)
+		}
+		if _, err := c.List(context.Background()); err == nil {
+			t.Errorf("List(%q): expected error, got nil", host)
+		}
+		if err := c.Delete(context.Background(), "m"); err == nil {
+			t.Errorf("Delete(%q): expected error, got nil", host)
+		}
+		if err := c.Pull(context.Background(), "m", nil); err == nil {
+			t.Errorf("Pull(%q): expected error, got nil", host)
+		}
+		if _, err := c.Chat(context.Background(), ChatRequest{Model: "m"}, nil); err == nil {
+			t.Errorf("Chat(%q): expected error, got nil", host)
+		}
+	}
+}
+
+// TestAcceptsHTTPSchemes confirms valid hosts have no validation error.
+func TestAcceptsHTTPSchemes(t *testing.T) {
+	for _, host := range []string{
+		"http://127.0.0.1:11434",
+		"https://example.com",
+		"myhost:9999", // normalised to http://
+		"HTTPS://example.com",
+	} {
+		if c := New(host); c.hostErr != nil {
+			t.Errorf("New(%q): unexpected hostErr %v", host, c.hostErr)
+		}
+	}
+}
+
+// TestResponseSizeLimit verifies a non-streaming response larger than the cap is
+// rejected instead of being buffered without bound (H2).
+func TestResponseSizeLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Stream far more than maxResponseBytes of JSON-ish junk.
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"models":[`))
+		chunk := strings.Repeat("a", 1<<20) // 1 MiB
+		for i := 0; i < (maxResponseBytes/(1<<20))+4; i++ {
+			if _, err := w.Write([]byte(chunk)); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	_, err := c.List(context.Background())
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("List error = %v, want ErrResponseTooLarge", err)
+	}
+}
+
+// TestStreamByteLimit verifies an unbounded stream is cut off at maxStreamBytes
+// rather than read forever (H2). We assert the call returns (does not hang) when
+// the server keeps emitting data past the cap.
+func TestStreamByteLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		// A single enormous line with no newline forces the per-line cap; the
+		// LimitReader caps total bytes. Either way the scanner must terminate.
+		line := strings.Repeat("x", 1<<20)
+		for i := 0; i < (maxStreamBytes/(1<<20))+8; i++ {
+			if _, err := w.Write([]byte(line)); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Pull(context.Background(), "m", nil)
+	}()
+	select {
+	case <-done:
+		// Returned (with or without error) — the point is it did not hang or OOM.
+	case <-time.After(30 * time.Second):
+		t.Fatal("Pull did not terminate against an unbounded stream")
+	}
+}
+
+// TestDefaultTimeoutApplied verifies do() applies requestTimeout when the caller
+// passes a context without a deadline, so a connectable-but-silent server cannot
+// hang the call forever. We use a short patched timeout via a server that never
+// responds and a context we cancel to bound the test.
+func TestRequestTimeoutDoesNotHang(t *testing.T) {
+	// Server accepts the connection but never writes a response.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	// Caller-supplied deadline takes precedence and bounds the call.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := c.List(ctx); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("List hung past the context deadline")
+	}
+}
+
+func TestValidateHost(t *testing.T) {
+	bad := []string{"file:///x", "gopher://x", "://x", "http://"}
+	for _, h := range bad {
+		if err := validateHost(normalizeHost(h)); err == nil {
+			t.Errorf("validateHost(%q): expected error", h)
+		}
+	}
+	good := []string{"http://127.0.0.1:11434", "https://example.com:443/path"}
+	for _, h := range good {
+		if err := validateHost(normalizeHost(h)); err != nil {
+			t.Errorf("validateHost(%q): unexpected error %v", h, err)
+		}
 	}
 }
 

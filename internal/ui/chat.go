@@ -28,6 +28,7 @@ type chatModel struct {
 	streaming bool
 	current   strings.Builder // assistant message being streamed
 	chunkSub  chan chatChunkMsg
+	ctx       context.Context // active stream context (for the chunk waiter)
 	cancel    context.CancelFunc
 	model     string // active model name
 	width     int
@@ -112,12 +113,17 @@ func (m chatModel) Update(msg tea.Msg) (chatModel, tea.Cmd) {
 		}
 
 	case chatChunkMsg:
-		if m.streaming {
+		if m.streaming && m.ctx != nil {
 			m.current.WriteString(msg.content)
 			m.refreshViewport()
 			m.viewport.GotoBottom()
-			return m, waitForChatChunk(m.chunkSub)
+			return m, waitForChatChunk(m.chunkSub, m.ctx)
 		}
+		return m, nil
+
+	case streamClosedMsg:
+		// The chunk waiter unblocked because the stream context was cancelled;
+		// nothing to do — chatDoneMsg drives the final state.
 		return m, nil
 
 	case chatDoneMsg:
@@ -126,6 +132,7 @@ func (m chatModel) Update(msg tea.Msg) (chatModel, tea.Cmd) {
 			m.cancel()
 			m.cancel = nil
 		}
+		m.ctx = nil
 		content := m.current.String()
 		m.current.Reset()
 		if msg.err != nil && content == "" {
@@ -185,12 +192,13 @@ func (m *chatModel) send(text string) tea.Cmd {
 	m.viewport.GotoBottom()
 
 	ctx, cancel := context.WithCancel(context.Background())
+	m.ctx = ctx
 	m.cancel = cancel
 	req := api.ChatRequest{Model: m.model, Messages: append([]api.ChatMessage{}, m.messages...)}
 	return tea.Batch(
 		m.spinner.Tick,
 		streamChat(m.client, req, m.chunkSub, ctx),
-		waitForChatChunk(m.chunkSub),
+		waitForChatChunk(m.chunkSub, ctx),
 	)
 }
 

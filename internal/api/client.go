@@ -19,20 +19,45 @@ import (
 // DefaultHost is the address Ollama listens on out of the box.
 const DefaultHost = "http://127.0.0.1:11434"
 
+// Resource limits guard against a malicious or misbehaving server (or an MITM on
+// a plain-HTTP host) exhausting memory by sending an unbounded response.
+const (
+	// maxResponseBytes caps a single non-streaming JSON response (e.g. /api/tags).
+	maxResponseBytes = 16 << 20 // 16 MiB
+	// maxStreamBytes caps the total size of a streaming response (chat / pull).
+	// Generous enough for very long generations while still bounded.
+	maxStreamBytes = 512 << 20 // 512 MiB
+	// maxLineBytes caps a single newline-delimited JSON record in a stream.
+	maxLineBytes = 1 << 20 // 1 MiB
+)
+
+// requestTimeout bounds non-streaming requests so the UI never hangs forever
+// against a host that accepts a connection but never responds.
+const requestTimeout = 15 * time.Second
+
 // ErrNotReachable is returned (wrapped) when the Ollama server cannot be
 // contacted. Callers can test for it with errors.Is to show a friendly
 // "is Ollama running?" message.
 var ErrNotReachable = errors.New("ollama server is not reachable")
 
+// ErrResponseTooLarge is returned when a server response exceeds the configured
+// size limit, indicating a likely malicious or buggy server.
+var ErrResponseTooLarge = errors.New("ollama response exceeded size limit")
+
 // Client talks to an Ollama HTTP API server.
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
+
+	// hostErr records a host-validation failure from New so every request can
+	// surface it instead of issuing a request to an unsupported endpoint.
+	hostErr error
 }
 
 // New creates a Client targeting host. If host is empty it falls back to the
 // OLLAMA_HOST environment variable and then to DefaultHost. A bare host:port or
-// host without a scheme is normalised to an http URL.
+// host without a scheme is normalised to an http URL. Only http and https hosts
+// are accepted; any other scheme is rejected and surfaced on every call.
 func New(host string) *Client {
 	if host == "" {
 		host = os.Getenv("OLLAMA_HOST")
@@ -40,22 +65,67 @@ func New(host string) *Client {
 	if host == "" {
 		host = DefaultHost
 	}
-	return &Client{
-		BaseURL: normalizeHost(host),
-		HTTP:    &http.Client{Timeout: 0}, // no global timeout; streaming uses ctx
+	base := normalizeHost(host)
+	c := &Client{
+		BaseURL: base,
+		// No global timeout (streaming relies on context), but bound connection
+		// setup so a black-holed host can't hang requests indefinitely.
+		HTTP: &http.Client{
+			Timeout: 0,
+			Transport: &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: (&net.Dialer{
+					Timeout:   10 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: 30 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+				ForceAttemptHTTP2:     true,
+			},
+		},
 	}
+	c.hostErr = validateHost(base)
+	return c
 }
+
+// HostError returns the host-validation error, if any, recorded when the Client
+// was created. A non-nil result means every API call will fail until the host is
+// corrected; callers can use this for an early, friendly startup message.
+func (c *Client) HostError() error { return c.hostErr }
 
 // normalizeHost ensures the host string is a usable base URL.
 func normalizeHost(host string) string {
 	host = strings.TrimSpace(host)
-	host = strings.TrimSuffix(host, "/")
 	if !strings.Contains(host, "://") {
 		// Bare "host:port" or "host". Ollama's convention treats a bare value
 		// as an HTTP host.
 		host = "http://" + host
 	}
+	// Drop a single trailing slash so endpoint joins don't double up. Done after
+	// scheme handling so a value like "http://" is not mangled into "http:/".
+	host = strings.TrimSuffix(host, "/")
 	return host
+}
+
+// validateHost parses the (already normalised) base URL and enforces an
+// http/https scheme allowlist with a non-empty host. The Ollama API only ever
+// speaks HTTP(S); rejecting other schemes (file, gopher, unix, ...) early avoids
+// confusing failures and host-handling foot-guns.
+func validateHost(base string) error {
+	u, err := url.Parse(base)
+	if err != nil {
+		return fmt.Errorf("invalid host %q: %w", base, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return fmt.Errorf("unsupported host scheme %q (only http and https are allowed)", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid host %q: missing host", base)
+	}
+	return nil
 }
 
 // wrapNetErr converts low-level connection failures into ErrNotReachable so the
@@ -84,8 +154,20 @@ func (c *Client) endpoint(path string) string {
 }
 
 // do performs an HTTP request, decoding a single JSON response into out (which
-// may be nil). It returns a friendly error for non-2xx responses.
+// may be nil). It returns a friendly error for non-2xx responses. If the caller
+// did not supply a deadline, a default requestTimeout is applied so the call
+// cannot hang forever.
 func (c *Client) do(ctx context.Context, method, path string, body, out interface{}) error {
+	if c.hostErr != nil {
+		return c.hostErr
+	}
+
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+	}
+
 	var reqBody io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -116,7 +198,18 @@ func (c *Client) do(ctx context.Context, method, path string, body, out interfac
 	if out == nil {
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	// Bound the response so a malicious/buggy server cannot exhaust memory.
+	// We read one byte beyond the cap to distinguish "exactly at the limit"
+	// from "over the limit".
+	lr := io.LimitReader(resp.Body, maxResponseBytes+1)
+	data, err := io.ReadAll(lr)
+	if err != nil {
+		return wrapNetErr(err)
+	}
+	if int64(len(data)) > maxResponseBytes {
+		return ErrResponseTooLarge
+	}
+	return json.Unmarshal(data, out)
 }
 
 // statusError builds a descriptive error from a non-2xx response, reading the
@@ -187,6 +280,9 @@ func (c *Client) Delete(ctx context.Context, model string) error {
 // Pull downloads a model, invoking onProgress for each streamed status update.
 // It blocks until the pull completes or the context is cancelled.
 func (c *Client) Pull(ctx context.Context, model string, onProgress func(PullProgress)) error {
+	if c.hostErr != nil {
+		return c.hostErr
+	}
 	body, err := json.Marshal(PullRequest{Model: model, Stream: true})
 	if err != nil {
 		return err
@@ -206,26 +302,26 @@ func (c *Client) Pull(ctx context.Context, model string, onProgress func(PullPro
 		return statusError(resp)
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner := newStreamScanner(resp.Body)
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
 		}
-		var p PullProgress
+		// Decode payload and the optional error envelope in one pass.
+		var p struct {
+			PullProgress
+			Error string `json:"error"`
+		}
 		if err := json.Unmarshal(line, &p); err != nil {
 			continue
 		}
 		// Surface server-side errors embedded in the stream.
-		var streamErr struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(line, &streamErr) == nil && streamErr.Error != "" {
-			return fmt.Errorf("ollama: %s", streamErr.Error)
+		if p.Error != "" {
+			return fmt.Errorf("ollama: %s", p.Error)
 		}
 		if onProgress != nil {
-			onProgress(p)
+			onProgress(p.PullProgress)
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -238,6 +334,9 @@ func (c *Client) Pull(ctx context.Context, model string, onProgress func(PullPro
 // fragment. It returns the final response chunk (with timing stats) when the
 // stream completes.
 func (c *Client) Chat(ctx context.Context, req ChatRequest, onChunk func(ChatResponse)) (ChatResponse, error) {
+	if c.hostErr != nil {
+		return ChatResponse{}, c.hostErr
+	}
 	req.Stream = true
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -259,34 +358,45 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest, onChunk func(ChatRes
 	}
 
 	var final ChatResponse
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner := newStreamScanner(resp.Body)
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
 		}
-		var streamErr struct {
+		// Decode payload and the optional error envelope in one pass.
+		var chunk struct {
+			ChatResponse
 			Error string `json:"error"`
 		}
-		if json.Unmarshal(line, &streamErr) == nil && streamErr.Error != "" {
-			return final, fmt.Errorf("ollama: %s", streamErr.Error)
-		}
-		var chunk ChatResponse
 		if err := json.Unmarshal(line, &chunk); err != nil {
 			continue
 		}
+		if chunk.Error != "" {
+			return final, fmt.Errorf("ollama: %s", chunk.Error)
+		}
 		if onChunk != nil {
-			onChunk(chunk)
+			onChunk(chunk.ChatResponse)
 		}
 		if chunk.Done {
-			final = chunk
+			final = chunk.ChatResponse
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return final, wrapNetErr(err)
 	}
 	return final, nil
+}
+
+// newStreamScanner returns a bufio.Scanner over a streaming response body that
+// is bounded both per-line (maxLineBytes) and in total (maxStreamBytes), so a
+// malicious or runaway server cannot exhaust memory. Exceeding the total cap
+// surfaces as a scanner error.
+func newStreamScanner(body io.Reader) *bufio.Scanner {
+	limited := io.LimitReader(body, maxStreamBytes)
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	return scanner
 }
 
 // defaultDialTimeout bounds quick health checks so the UI does not hang when

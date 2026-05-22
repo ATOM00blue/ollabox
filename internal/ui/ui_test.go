@@ -1,12 +1,15 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ATOM00blue/ollabox/internal/api"
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestFriendlyErrorUnreachable(t *testing.T) {
@@ -121,6 +124,63 @@ func TestViewString(t *testing.T) {
 		if got := v.String(); got != want {
 			t.Errorf("view(%d).String() = %q, want %q", v, got, want)
 		}
+	}
+}
+
+// TestWaitForChatChunkUnblocksOnCancel is the regression test for the chat
+// stream-waiter goroutine leak (M2): when the stream context is cancelled and no
+// chunk is pending, the waiter must return promptly with streamClosedMsg instead
+// of blocking on the channel forever.
+func TestWaitForChatChunkUnblocksOnCancel(t *testing.T) {
+	sub := make(chan chatChunkMsg)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // already cancelled, nothing on the channel
+
+	got := make(chan tea.Msg, 1)
+	go func() { got <- waitForChatChunk(sub, ctx)() }()
+
+	select {
+	case msg := <-got:
+		if _, ok := msg.(streamClosedMsg); !ok {
+			t.Errorf("got %T, want streamClosedMsg", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForChatChunk did not unblock on cancelled context (goroutine leak)")
+	}
+}
+
+// TestWaitForChatChunkPrefersBufferedValue ensures a chunk already buffered on
+// the channel is still delivered even if the context is also done.
+func TestWaitForChatChunkPrefersBufferedValue(t *testing.T) {
+	sub := make(chan chatChunkMsg, 1)
+	sub <- chatChunkMsg{content: "hi"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	msg := waitForChatChunk(sub, ctx)()
+	cc, ok := msg.(chatChunkMsg)
+	if !ok || cc.content != "hi" {
+		t.Errorf("got %#v, want buffered chatChunkMsg{content:hi}", msg)
+	}
+}
+
+// TestWaitForPullProgressUnblocksOnCancel is the same regression test for the
+// pull progress waiter.
+func TestWaitForPullProgressUnblocksOnCancel(t *testing.T) {
+	sub := make(chan pullProgressMsg)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	got := make(chan tea.Msg, 1)
+	go func() { got <- waitForPullProgress(sub, ctx)() }()
+
+	select {
+	case msg := <-got:
+		if _, ok := msg.(streamClosedMsg); !ok {
+			t.Errorf("got %T, want streamClosedMsg", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForPullProgress did not unblock on cancelled context (goroutine leak)")
 	}
 }
 

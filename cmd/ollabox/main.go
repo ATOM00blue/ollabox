@@ -34,6 +34,15 @@ func main() {
 
 	client := api.New(*host)
 
+	// Reject an unusable host (wrong scheme, missing host) up front with a clear
+	// message rather than launching into a UI that can never connect.
+	if err := client.HostError(); err != nil {
+		fmt.Fprintln(os.Stderr, banner())
+		fmt.Fprintf(os.Stderr, "  ✗  Invalid -host/OLLAMA_HOST: %v\n", err)
+		fmt.Fprintf(os.Stderr, "     Use an http(s) URL, e.g. %s\n", api.DefaultHost)
+		os.Exit(2)
+	}
+
 	// Friendly pre-flight check: warn (but don't block) if Ollama is down. The
 	// TUI itself also handles this and recovers automatically once Ollama comes
 	// up, so we only print a hint and continue.
